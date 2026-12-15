@@ -1,4 +1,3 @@
-
 from collections import Counter, defaultdict
 
 import streamlit as st
@@ -16,12 +15,14 @@ st.set_page_config(
 
 SPREADSHEET_ID = "1SqSUKqB9VzYElPvAdl3Hf_vAiygcMruboGyV6-Nzz_g"
 
-# v3.3 재처리 결과 열 구조
-# A 실행ID / B 분석시각 / C 모델 / D 프롬프트 버전
+# v4.0 결과 시트 구조
+# A 실행ID / B 분석시각 / C 모델 / D 프롬프트버전
 # E 민원ID / F 접수시간 / G 민원내용 / H 관련장소
 # I 민원유형 / J 담당부서 / K 통합그룹ID / L 통합주제
-# M 분류상태 / N 분석메모 / O 공개승인
-RANGE_NAME = "AI_재처리결과!A1:O"
+# M 분류상태 / N 분석메모 / O 적절성판정
+# P 감지유형 / Q 판단근거
+
+RANGE_NAME = "AI_v4_결과!A1:Q"
 
 SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets.readonly"
@@ -32,6 +33,7 @@ SCOPES = [
 # Google 서비스 계정 인증
 # ==========================================
 def get_sheets_service():
+
     service_account_info = dict(
         st.secrets["gcp_service_account"]
     )
@@ -50,7 +52,7 @@ def get_sheets_service():
 
 
 # ==========================================
-# 공개 승인된 최신 결과 불러오기
+# v4 결과 불러오기
 # ==========================================
 @st.cache_data(ttl=30)
 def load_public_data():
@@ -70,38 +72,13 @@ def load_public_data():
     values = result.get("values", [])
 
     if len(values) <= 1:
-        return [], False
-
-    has_approval_column = len(values[0]) >= 15
-
-    rows = []
-
-    for raw_row in values[1:]:
-        row = raw_row + [""] * (15 - len(raw_row))
-        rows.append(row)
-
-    run_ids = [
-        str(row[0]).strip()
-        for row in rows
-        if str(row[0]).strip()
-    ]
-
-    if not run_ids:
-        return [], has_approval_column
-
-    # 가장 최근 실행 ID 선택
-    latest_run_id = max(run_ids)
+        return []
 
     records = []
 
-    for row in rows:
+    for raw_row in values[1:]:
 
-        if str(row[0]).strip() != latest_run_id:
-            continue
-
-        # 공개 승인된 민원만 표시
-        if str(row[14]).strip() != "승인":
-            continue
+        row = raw_row + [""] * (17 - len(raw_row))
 
         content = str(row[6]).strip()
 
@@ -109,15 +86,35 @@ def load_public_data():
             continue
 
         records.append({
+            "run_id": str(row[0]).strip(),
+            "analyzed_at": str(row[1]).strip(),
+            "model": str(row[2]).strip(),
+            "prompt_version": str(row[3]).strip(),
+            "complaint_id": str(row[4]).strip(),
+            "received_at": str(row[5]).strip(),
             "content": content,
+            "location": str(row[7]).strip(),
             "category": str(row[8]).strip(),
             "department": str(row[9]).strip(),
             "group_id": str(row[10]).strip(),
             "topic": str(row[11]).strip(),
             "ai_status": str(row[12]).strip(),
+            "analysis_note": str(row[13]).strip(),
+            "suitability": str(row[14]).strip(),
+            "detection_type": str(row[15]).strip(),
+            "reason": str(row[16]).strip(),
         })
 
-    return records, has_approval_column
+    # 민원ID 기준 중복 제거
+    unique_records = {}
+
+    for record in records:
+        complaint_id = record["complaint_id"]
+
+        if complaint_id:
+            unique_records[complaint_id] = record
+
+    return list(unique_records.values())
 
 
 # ==========================================
@@ -158,19 +155,18 @@ def normalize_ai_status(value):
 
 
 # ==========================================
-# 대시보드 제목
+# 제목
 # ==========================================
 st.title("📊 학교 민원 AI 분석 대시보드")
 
 st.caption(
-    "Google Forms → Google Sheets → AI 분석 → "
-    "공개 승인 → 대시보드"
+    "Google Forms → Google Sheets → AI 분석 → Streamlit"
 )
 
 st.info(
-    "발표 시연용 가상 민원 중 공개 검토와 승인을 마친 "
-    "내용만 표시합니다. 실제 개인정보, 실명, 연락처, "
-    "주소 또는 특정인을 비난하는 내용은 입력하지 마세요."
+    "발표 시연용 가상 민원 데이터입니다. "
+    "실제 개인정보나 특정인을 식별할 수 있는 정보는 "
+    "공개하지 않습니다."
 )
 
 left, right = st.columns([5, 1])
@@ -189,25 +185,13 @@ with right:
 # ==========================================
 try:
 
-    records, has_approval_column = load_public_data()
+    records = load_public_data()
 
-except Exception:
+except Exception as e:
 
-    st.error(
-        "데이터를 불러오지 못했습니다. "
-        "Google Sheets 보기 권한과 "
-        "Streamlit Secrets 설정을 확인해 주세요."
-    )
+    st.error("Google Sheets 데이터를 불러오지 못했습니다.")
 
-    st.stop()
-
-
-if not has_approval_column:
-
-    st.warning(
-        "공개 승인 열이 없습니다. "
-        "AI_재처리결과 시트 O1에 '공개승인'을 입력해 주세요."
-    )
+    st.code(str(e))
 
     st.stop()
 
@@ -215,8 +199,7 @@ if not has_approval_column:
 if not records:
 
     st.warning(
-        "현재 공개 승인된 최신 실행 결과가 없습니다. "
-        "검토를 마친 가상 민원에만 O열에 '승인'을 입력해 주세요."
+        "AI_v4_결과 시트에 표시할 민원이 없습니다."
     )
 
     st.stop()
@@ -229,6 +212,11 @@ total_count = len(records)
 
 status_counts = Counter(
     normalize_ai_status(r["ai_status"])
+    for r in records
+)
+
+suitability_counts = Counter(
+    r["suitability"] or "판단보류"
     for r in records
 )
 
@@ -249,10 +237,35 @@ st.markdown("### 핵심 분석 지표")
 
 c1, c2, c3, c4 = st.columns(4)
 
-c1.metric("공개 민원", f"{total_count}건")
+c1.metric("전체 민원", f"{total_count}건")
 c2.metric("AI 분석 완료", f"{status_counts['완료']}건")
 c3.metric("분석 보류", f"{status_counts['보류']}건")
 c4.metric("분석 오류", f"{status_counts['오류']}건")
+
+
+# ==========================================
+# 적절성 판정
+# ==========================================
+st.divider()
+
+st.markdown("### 민원 적절성 판정")
+
+s1, s2, s3 = st.columns(3)
+
+s1.metric(
+    "적절",
+    f"{suitability_counts['적절']}건"
+)
+
+s2.metric(
+    "부적절",
+    f"{suitability_counts['부적절']}건"
+)
+
+s3.metric(
+    "판단 보류",
+    f"{suitability_counts['판단보류']}건"
+)
 
 
 # ==========================================
@@ -318,9 +331,7 @@ for record in records:
 
 if not grouped:
 
-    st.info(
-        "공개 승인된 민원 중 그룹 정보가 없습니다."
-    )
+    st.info("민원 그룹 정보가 없습니다.")
 
 else:
 
@@ -334,10 +345,7 @@ else:
 
     g1, g2 = st.columns(2)
 
-    g1.metric(
-        "공개된 민원 그룹",
-        f"{len(grouped)}개"
-    )
+    g1.metric("민원 그룹", f"{len(grouped)}개")
 
     g2.metric(
         "그룹에 포함된 민원",
@@ -346,9 +354,7 @@ else:
 
     for (group_id, topic), items in group_counts:
 
-        with st.expander(
-            f"{topic} · {len(items)}건"
-        ):
+        with st.expander(f"{topic} · {len(items)}건"):
 
             st.caption(f"그룹 ID: {group_id}")
 
@@ -359,6 +365,7 @@ else:
                 st.write(item["content"])
 
                 st.caption(
+                    f"민원 ID: {item['complaint_id']} · "
                     f"유형: {item['category'] or '미지정'} · "
                     f"담당 부서: {item['department'] or '미배정'}"
                 )
@@ -371,13 +378,9 @@ st.divider()
 
 st.header("🔎 가상 민원 검색")
 
-st.caption(
-    "공개 승인된 최신 실행 결과에서 민원 내용을 검색할 수 있습니다."
-)
-
 search_text = st.text_input(
     "민원 검색",
-    placeholder="예: 세면대, 급식, 프로젝터...",
+    placeholder="예: 세면대, 급식, 프로젝터..."
 )
 
 categories = sorted({
@@ -390,7 +393,7 @@ category_options = ["전체"] + categories
 
 selected_category = st.selectbox(
     "민원 유형 필터",
-    category_options,
+    category_options
 )
 
 topics = sorted({
@@ -403,7 +406,7 @@ topic_options = ["전체"] + topics
 
 selected_topic = st.selectbox(
     "통합 주제 필터",
-    topic_options,
+    topic_options
 )
 
 
@@ -426,11 +429,14 @@ for record in records:
         continue
 
     searchable_text = " ".join([
+        record["complaint_id"],
         record["content"],
         record["category"],
         record["department"],
         record["topic"],
         record["group_id"],
+        record["suitability"],
+        record["detection_type"],
     ]).lower()
 
     if query and query not in searchable_text:
@@ -439,9 +445,7 @@ for record in records:
     filtered_records.append(record)
 
 
-st.write(
-    f"검색 결과: **{len(filtered_records)}건**"
-)
+st.write(f"검색 결과: **{len(filtered_records)}건**")
 
 
 # ==========================================
@@ -449,21 +453,16 @@ st.write(
 # ==========================================
 if not filtered_records:
 
-    st.info(
-        "검색 조건에 맞는 민원이 없습니다."
-    )
+    st.info("검색 조건에 맞는 민원이 없습니다.")
 
 else:
 
-    for index, record in enumerate(
-        filtered_records,
-        start=1
-    ):
+    for index, record in enumerate(filtered_records, start=1):
 
         title_text = (
-            f"{index}. "
-            f"{record['category'] or '유형 미지정'}"
-            f" · {record['department'] or '담당 부서 미지정'}"
+            f"{index}. {record['complaint_id']} · "
+            f"{record['category'] or '유형 미지정'} · "
+            f"{record['department'] or '담당 부서 미지정'}"
         )
 
         with st.expander(title_text):
@@ -475,38 +474,56 @@ else:
 
             with col1:
                 st.markdown("**② 민원 유형**")
-                st.write(
-                    record["category"] or "미지정"
-                )
+                st.write(record["category"] or "미지정")
 
             with col2:
                 st.markdown("**③ 담당 부서**")
-                st.write(
-                    record["department"] or "미배정"
-                )
+                st.write(record["department"] or "미배정")
 
-            st.markdown("**④ 통합 주제**")
-            st.write(
-                record["topic"] or "주제 없음"
-            )
+            st.markdown("**④ 관련 장소**")
+            st.write(record["location"] or "미지정")
 
-            st.markdown("**⑤ AI 분석 상태**")
+            st.markdown("**⑤ 통합 주제**")
+            st.write(record["topic"] or "주제 없음")
 
-            status = normalize_ai_status(
-                record["ai_status"]
-            )
+            st.markdown("**⑥ AI 분석 상태**")
+
+            status = normalize_ai_status(record["ai_status"])
 
             if status == "완료":
                 st.success("분석 완료")
-
             elif status == "보류":
                 st.warning("분석 보류")
-
             elif status == "오류":
                 st.error("분석 오류")
-
             else:
                 st.info("미분류")
+
+            st.markdown("**⑦ 적절성 판정**")
+
+            suitability = record["suitability"] or "판단보류"
+
+            if suitability == "적절":
+                st.success(suitability)
+            elif suitability == "부적절":
+                st.warning(suitability)
+            else:
+                st.info(suitability)
+
+            st.markdown("**⑧ 감지 유형**")
+            st.write(record["detection_type"] or "해당 없음")
+
+            st.markdown("**⑨ AI 판단 근거**")
+            st.write(record["reason"] or "판단 근거 없음")
+
+            st.markdown("**⑩ AI 분석 메모**")
+            st.write(record["analysis_note"] or "메모 없음")
+
+            st.caption(
+                f"민원 ID: {record['complaint_id']} · "
+                f"분석 모델: {record['model']} · "
+                f"프롬프트: {record['prompt_version']}"
+            )
 
 
 # ==========================================
@@ -516,7 +533,5 @@ st.divider()
 
 st.caption(
     "학교 민원 AI 자동화 시연 시스템 | "
-    "최신 재처리 실행 결과 중 공개 승인된 가상 민원만 표시합니다. "
-    "AI 분류는 시연용이며 최종 판단은 사람의 검토가 필요합니다."
+    "AI 분석은 시연용이며 최종 판단은 사람의 검토가 필요합니다."
 )
-
